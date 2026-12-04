@@ -6,6 +6,8 @@ DOMAIN-SUFFIX,mirror.gcr.io
 # Aliexpress payments
 DOMAIN-SUFFIX,inplat-tech.com
 
+DOMAIN-SUFFIX,bakai.kg
+
 # OneDrive
 DOMAIN-SUFFIX,my.microsoftpersonalcontent.com
 # Misc
