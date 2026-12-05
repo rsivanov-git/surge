@@ -1,0 +1,565 @@
+const TITLE = "Export Family Proxies";
+const PROVIDER_NAME = "proxy-list";
+const DEFAULT_FINGERPRINT = "firefox";
+const SHARED_MARKER = "*";
+
+function readArguments() {
+    const args = Object.create(null);
+
+    for (const item of ($argument || "").split("&")) {
+        const pos = item.indexOf("=");
+
+        if (pos > 0) {
+            args[item.slice(0, pos)] =
+                decodeURIComponent(item.slice(pos + 1));
+        }
+    }
+
+    for (const key of ["token", "gistId", "file"]) {
+        if (!args[key]) {
+            throw new Error(`Missing argument: ${key}`);
+        }
+    }
+
+    if (!/^[a-f0-9]+$/i.test(args.gistId)) {
+        throw new Error("Invalid Gist ID");
+    }
+
+    args.apiUrl =
+        `https://api.github.com/gists/${args.gistId}`;
+
+    return args;
+}
+
+function readProxies() {
+    return new Promise((resolve, reject) => {
+        $httpAPI(
+            "GET",
+            "/v1/profiles/current",
+            { sensitive: 1 },
+            result => {
+                if (!result || result.error) {
+                    return reject(
+                        new Error("Cannot read current profile")
+                    );
+                }
+
+                const profile = result.profile;
+
+                if (typeof profile !== "string") {
+                    return reject(
+                        new Error("Missing profile field")
+                    );
+                }
+
+                const match = profile.match(
+                    /^\[Proxy\][ \t]*\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m
+                );
+
+                if (!match) {
+                    return reject(
+                        new Error("Proxy section not found")
+                    );
+                }
+
+                const content = match[1];
+
+                if (!content.trim()) {
+                    return reject(
+                        new Error("Proxy section is empty")
+                    );
+                }
+
+                if (/^\s*#!include\b/m.test(content)) {
+                    return reject(
+                        new Error("Unresolved Proxy includes")
+                    );
+                }
+
+                resolve(content);
+            }
+        );
+    });
+}
+
+// Split comma-separated fields, preserving quoted values.
+function splitFields(text) {
+    const fields = [];
+    let field = "";
+    let quote = null;
+    let escaped = false;
+
+    for (const ch of text) {
+        if (escaped) {
+            field += ch;
+            escaped = false;
+            continue;
+        }
+
+        if (quote && ch === "\\") {
+            field += ch;
+            escaped = true;
+            continue;
+        }
+
+        if (quote) {
+            field += ch;
+
+            if (ch === quote) {
+                quote = null;
+            }
+
+            continue;
+        }
+
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            field += ch;
+            continue;
+        }
+
+        if (ch === ",") {
+            fields.push(field.trim());
+            field = "";
+            continue;
+        }
+
+        field += ch;
+    }
+
+    if (quote || escaped) {
+        throw new Error("Invalid quoted proxy parameter");
+    }
+
+    fields.push(field.trim());
+
+    return fields;
+}
+
+function unquote(value) {
+    value = value.trim();
+
+    if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+    ) {
+        return value
+            .slice(1, -1)
+            .replace(/\\(["'\\])/g, "$1");
+    }
+
+    return value;
+}
+
+function parseBoolean(value, name) {
+    switch (String(value).toLowerCase()) {
+        case "true":
+        case "1":
+            return true;
+
+        case "false":
+        case "0":
+            return false;
+
+        default:
+            throw new Error(`Invalid boolean: ${name}`);
+    }
+}
+
+function parseProxy(line) {
+    line = line.trim();
+
+    if (!line || /^[#;]/.test(line)) {
+        return null;
+    }
+
+    const pos = line.indexOf("=");
+
+    if (pos < 0) {
+        return null;
+    }
+
+    const originalName = unquote(
+        line.slice(0, pos).trim()
+    );
+
+    // Only export proxies marked with an asterisk.
+    if (!originalName.includes(SHARED_MARKER)) {
+        return null;
+    }
+
+    const name = originalName
+        .split(SHARED_MARKER)
+        .join("")
+        .replace(/[ \t]{2,}/g, " ")
+        .trim();
+
+    if (!name) {
+        throw new Error("Empty proxy name");
+    }
+
+    const fields = splitFields(line.slice(pos + 1));
+    const type = fields[0].toLowerCase();
+
+    if (type !== "anytls") {
+        throw new Error(
+            `Unsupported protocol: ${type} (${name})`
+        );
+    }
+
+    if (fields.length < 3) {
+        throw new Error(`Invalid proxy: ${name}`);
+    }
+
+    const server = unquote(fields[1]);
+    const portText = fields[2];
+    const port = Number(portText);
+
+    if (
+        !server ||
+        !/^\d+$/.test(portText) ||
+        !Number.isInteger(port) ||
+        port < 1 ||
+        port > 65535
+    ) {
+        throw new Error(`Invalid server or port: ${name}`);
+    }
+
+    const params = Object.create(null);
+
+    for (const field of fields.slice(3)) {
+        const index = field.indexOf("=");
+
+        if (index < 1) {
+            continue;
+        }
+
+        const key = field
+            .slice(0, index)
+            .trim()
+            .toLowerCase();
+
+        params[key] = unquote(
+            field.slice(index + 1)
+        );
+    }
+
+    return {
+        name,
+        type,
+        server,
+        port,
+        params
+    };
+}
+
+function mapFingerprint(value) {
+    if (!value) {
+        return DEFAULT_FINGERPRINT;
+    }
+
+    const fingerprint = value.toLowerCase();
+
+    // Surge-specific fingerprints.
+    if (/^apple-\d+$/.test(fingerprint)) {
+        return "safari";
+    }
+
+    if (/^chromium-\d+$/.test(fingerprint)) {
+        return "chrome";
+    }
+
+    if (fingerprint === "auto") {
+        return DEFAULT_FINGERPRINT;
+    }
+
+    // Explicitly disabled TLS fingerprint emulation.
+    if (fingerprint === "none") {
+        return null;
+    }
+
+    if (fingerprint === "ios") {
+        return "iOS";
+    }
+
+    const supported = [
+        "chrome",
+        "firefox",
+        "safari",
+        "android",
+        "edge",
+        "360",
+        "qq",
+        "random"
+    ];
+
+    if (!supported.includes(fingerprint)) {
+        throw new Error(
+            "Unsupported client-fingerprint"
+        );
+    }
+
+    return fingerprint;
+}
+
+function convertAnyTLS(proxy) {
+    const p = proxy.params;
+
+    if (!p.password) {
+        throw new Error(
+            `Missing password: ${proxy.name}`
+        );
+    }
+
+    // Reject advanced options that cannot be safely
+    // converted by this minimal mapper.
+    for (const key of [
+        "underlying-proxy",
+        "shadow-tls-password",
+        "client-cert",
+        "ech-config",
+        "server-cert-fingerprint-sha256"
+    ]) {
+        if (p[key]) {
+            throw new Error(
+                `Unsupported option ${key}: ${proxy.name}`
+            );
+        }
+    }
+
+    if (p.sni?.toLowerCase() === "off") {
+        throw new Error(
+            `Unsupported sni=off: ${proxy.name}`
+        );
+    }
+
+    const result = {
+        name: proxy.name,
+        type: "anytls",
+        server: proxy.server,
+        port: proxy.port,
+        password: p.password,
+        sni: p.sni || proxy.server
+    };
+
+    const fingerprint = mapFingerprint(
+        p["client-fingerprint"]
+    );
+
+    if (fingerprint !== null) {
+        result["client-fingerprint"] = fingerprint;
+    }
+
+    result.udp = true;
+
+    if (p["skip-cert-verify"] !== undefined) {
+        result["skip-cert-verify"] = parseBoolean(
+            p["skip-cert-verify"],
+            "skip-cert-verify"
+        );
+    }
+
+    if (p["server-cert-verify-name"]) {
+        result["name-cert-verify"] =
+            p["server-cert-verify-name"];
+    }
+
+    if (p.tfo !== undefined) {
+        result.tfo = parseBoolean(p.tfo, "tfo");
+    }
+
+    if (p.alpn) {
+        result.alpn = p.alpn
+            .split(",")
+            .map(value => value.trim())
+            .filter(Boolean);
+    }
+
+    return result;
+}
+
+function convertProxies(content) {
+    const proxies = [];
+    const names = new Set();
+
+    for (const line of content.split(/\r?\n/)) {
+        const source = parseProxy(line);
+
+        if (!source) {
+            continue;
+        }
+
+        const proxy = convertAnyTLS(source);
+
+        if (names.has(proxy.name)) {
+            throw new Error(
+                `Duplicate proxy name: ${proxy.name}`
+            );
+        }
+
+        names.add(proxy.name);
+        proxies.push(proxy);
+    }
+
+    // Prevent accidental publication of an empty list.
+    if (!proxies.length) {
+        throw new Error("No shared proxies found");
+    }
+
+    return proxies;
+}
+
+// JSON scalar notation is compatible with YAML.
+function yamlValue(value) {
+    return JSON.stringify(value);
+}
+
+function generateYaml(proxies) {
+    const lines = [
+        "proxy-providers:",
+        `  ${PROVIDER_NAME}:`,
+        "    type: inline",
+        "    payload:"
+    ];
+
+    for (const proxy of proxies) {
+        lines.push(
+            `      - name: ${yamlValue(proxy.name)}`
+        );
+
+        for (const [key, value] of Object.entries(proxy)) {
+            if (key === "name") {
+                continue;
+            }
+
+            lines.push(
+                `        ${key}: ${yamlValue(value)}`
+            );
+        }
+
+        lines.push("");
+    }
+
+    return lines.join("\n").trimEnd() + "\n";
+}
+
+function githubRequest(method, args, payload) {
+    return new Promise((resolve, reject) => {
+        const options = {
+            url: args.apiUrl,
+            timeout: 15,
+            "auto-redirect": false,
+            headers: {
+                "Authorization": `Bearer ${args.token}`,
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "Surge-ExportFamilyProxies"
+            }
+        };
+
+        if (payload !== undefined) {
+            options.body = JSON.stringify(payload);
+        }
+
+        $httpClient[method](
+            options,
+            (error, response, data) => {
+                if (error || !response) {
+                    return reject(
+                        new Error("GitHub connection failed")
+                    );
+                }
+
+                if (
+                    response.status < 200 ||
+                    response.status >= 300
+                ) {
+                    return reject(
+                        new Error(
+                            `GitHub ${method.toUpperCase()} ` +
+                            `HTTP ${response.status}`
+                        )
+                    );
+                }
+
+                try {
+                    resolve(JSON.parse(data));
+                } catch {
+                    reject(
+                        new Error("Invalid GitHub response")
+                    );
+                }
+            }
+        );
+    });
+}
+
+async function main() {
+    const args = readArguments();
+
+    const content = await readProxies();
+    const proxies = convertProxies(content);
+    const yaml = generateYaml(proxies);
+
+    const existing = await githubRequest("get", args);
+
+    if (existing.public !== false) {
+        throw new Error("Target Gist is not secret");
+    }
+
+    const current = existing.files?.[args.file];
+
+    if (
+        current &&
+        !current.truncated &&
+        current.content === yaml
+    ) {
+        return {
+            title: TITLE,
+            content:
+                "Already up to date\n" +
+                `Shared proxies: ${proxies.length}\n` +
+                args.file,
+            style: "info"
+        };
+    }
+
+    await githubRequest("patch", args, {
+        files: {
+            [args.file]: {
+                content: yaml
+            }
+        }
+    });
+
+    console.log(
+        `Exported shared proxies: ${proxies.length}`
+    );
+
+    return {
+        title: TITLE,
+        content:
+            `${current ? "File updated" : "File created"}\n` +
+            `Shared proxies: ${proxies.length}\n` +
+            args.file,
+        style: "good"
+    };
+}
+
+main()
+    .catch(error => {
+        console.log(error.message);
+
+        return {
+            title: TITLE,
+            content: `Export failed\n${error.message}`,
+            style: "error"
+        };
+    })
+    .then(result => {
+        result.content +=
+            "\n" + new Date().toLocaleString();
+
+        $done(result);
+    });
