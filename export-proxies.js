@@ -63,17 +63,23 @@ function readProxies() {
                     );
                 }
 
-                const content = match[1];
-
-                if (!content.trim()) {
+                if (/^\s*#!include\b/m.test(match[1])) {
                     return reject(
-                        new Error("Proxy section is empty")
+                        new Error("Unresolved Proxy includes")
                     );
                 }
 
-                if (/^\s*#!include\b/m.test(content)) {
+                // Match only the type immediately after the proxy name.
+                const content = match[1].replace(
+                    /^[^=\r\n]+=[ \t]*(?:tailscale|"tailscale"|'tailscale')[ \t]*(?=,|#|;|\/\/|$).*(?:\r?\n|$)/gim,
+                    ""
+                );
+
+                if (!content.split("\n").some(line =>
+                    /^(?!#|;|\/\/)[^=]+=/.test(line.trim())
+                )) {
                     return reject(
-                        new Error("Unresolved Proxy includes")
+                        new Error("Proxy section is empty")
                     );
                 }
 
