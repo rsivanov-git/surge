@@ -201,6 +201,10 @@ function parseProxy(line) {
     const fields = splitFields(line.slice(pos + 1));
     const type = fields[0].toLowerCase();
 
+    if (type === "tailscale") {
+        return null;
+    }
+
     if (type !== "anytls") {
         throw new Error(
             `Unsupported protocol: ${type} (${name})`
