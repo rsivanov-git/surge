@@ -205,7 +205,7 @@ function parseProxy(line) {
         return null;
     }
 
-    if (type !== "anytls") {
+    if (type !== "anytls" && type !== "vless") {
         throw new Error(
             `Unsupported protocol: ${type} (${name})`
         );
@@ -315,6 +315,52 @@ function convertAnyTLS(proxy) {
         );
     }
 
+    return {
+        password: p.password,
+        sni: p.sni || proxy.server
+    };
+}
+
+function convertVlessGrpc(proxy) {
+    const p = proxy.params;
+
+    if (!parseBoolean(p.grpc ?? false, "grpc") ||
+        parseBoolean(p.ws ?? false, "ws") ||
+        parseBoolean(p.xhttp ?? false, "xhttp")) {
+        throw new Error(`Expected VLESS gRPC: ${proxy.name}`);
+    }
+
+    if (!p.username?.trim()) {
+        throw new Error(`Missing VLESS username: ${proxy.name}`);
+    }
+
+    if (!parseBoolean(p.tls ?? false, "tls") || p["reality-public-key"]) {
+        throw new Error(`Expected VLESS gRPC with TLS: ${proxy.name}`);
+    }
+
+    const servername = p.sni || proxy.server;
+    const service = p["grpc-service-name"] || "";
+
+    if (p.flow || (p.encryption && p.encryption !== "none") ||
+        (p["grpc-mode"] || "gun").toLowerCase() !== "gun" ||
+        (p["grpc-authority"] && p["grpc-authority"] !== servername) ||
+        service.startsWith("/")) {
+        throw new Error(`Unsupported VLESS gRPC options: ${proxy.name}`);
+    }
+
+    return {
+        uuid: p.username,
+        tls: true,
+        servername,
+        network: "grpc",
+        "grpc-opts": { "grpc-service-name": service },
+        "packet-encoding": "xudp"
+    };
+}
+
+function convertProxy(proxy) {
+    const p = proxy.params;
+
     // Reject advanced options that cannot be safely
     // converted by this minimal mapper.
     for (const key of [
@@ -339,11 +385,12 @@ function convertAnyTLS(proxy) {
 
     const result = {
         name: proxy.name,
-        type: "anytls",
+        type: proxy.type,
         server: proxy.server,
         port: proxy.port,
-        password: p.password,
-        sni: p.sni || proxy.server
+        ...(proxy.type === "anytls"
+            ? convertAnyTLS(proxy)
+            : convertVlessGrpc(proxy))
     };
 
     const fingerprint = mapFingerprint(
@@ -393,7 +440,7 @@ function convertProxies(content) {
             continue;
         }
 
-        const proxy = convertAnyTLS(source);
+        const proxy = convertProxy(source);
 
         if (names.has(proxy.name)) {
             throw new Error(
