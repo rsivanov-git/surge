@@ -358,6 +358,104 @@ function convertVlessGrpc(proxy) {
     };
 }
 
+function convertVlessXhttp(proxy) {
+    const p = proxy.params;
+
+    if (!parseBoolean(p.xhttp ?? false, "xhttp") ||
+        parseBoolean(p.grpc ?? false, "grpc") ||
+        parseBoolean(p.ws ?? false, "ws")) {
+        throw new Error(`Expected VLESS XHTTP: ${proxy.name}`);
+    }
+
+    if (!p.username?.trim()) {
+        throw new Error(`Missing VLESS username: ${proxy.name}`);
+    }
+
+    if (!parseBoolean(p.tls ?? false, "tls") || p["reality-public-key"]) {
+        throw new Error(`Expected VLESS XHTTP with TLS: ${proxy.name}`);
+    }
+
+    if ((p["xhttp-mode"] || "").toLowerCase() !== "stream-one" ||
+        p.flow || (p.encryption && p.encryption !== "none")) {
+        throw new Error(`Expected VLESS XHTTP stream-one without flow or extra encryption: ${proxy.name}`);
+    }
+
+    const servername = p.sni || proxy.server;
+    const opts = {
+        path: p["xhttp-path"] || "/",
+        host: p["xhttp-host"] || servername,
+        mode: "stream-one"
+    };
+
+    // Mihomo disables XHTTP connection reuse unless explicitly configured.
+    const reuse = { "max-concurrency": "32" };
+    const limits = {
+        "xhttp-xmux-max-concurrency": "max-concurrency",
+        "xhttp-xmux-max-reuse-times": "c-max-reuse-times",
+        "xhttp-xmux-max-request-times": "h-max-request-times",
+        "xhttp-xmux-max-reusable-secs": "h-max-reusable-secs"
+    };
+
+    function readRange(key) {
+        const value = p[key];
+        if (!/^\d+(?:-\d+)?$/.test(value) ||
+            value.split("-").some(part => !Number.isSafeInteger(Number(part))) ||
+            (value.includes("-") && Number(value.split("-")[0]) > Number(value.split("-")[1]))) {
+            throw new Error(`Invalid ${key}: ${proxy.name}`);
+        }
+        return value;
+    }
+
+    if (!Object.keys(limits).some(key => p[key] !== undefined)) {
+        reuse["h-max-request-times"] = "600-900";
+        reuse["h-max-reusable-secs"] = "1800-3000";
+    }
+
+    for (const [key, target] of Object.entries(limits)) {
+        if (p[key] !== undefined) {
+            reuse[target] = readRange(key);
+        }
+    }
+
+    if (p["xhttp-padding-bytes"] !== undefined) {
+        opts["x-padding-bytes"] = readRange("xhttp-padding-bytes");
+    }
+
+    const supported = new Set([
+        "xhttp-path",
+        "xhttp-host",
+        "xhttp-mode",
+        "xhttp-padding-bytes",
+        ...Object.keys(limits)
+    ]);
+
+    // Do not silently drop options that might change transport behavior.
+    for (const key of Object.keys(p)) {
+        if (key.startsWith("xhttp-") && !supported.has(key)) {
+            throw new Error(`Unsupported option ${key}: ${proxy.name}`);
+        }
+    }
+
+    opts["reuse-settings"] = reuse;
+
+    return {
+        uuid: p.username,
+        tls: true,
+        servername,
+        network: "xhttp",
+        "xhttp-opts": opts,
+        "packet-encoding": "xudp"
+    };
+}
+
+function convertVless(proxy) {
+    if (parseBoolean(proxy.params.xhttp ?? false, "xhttp")) {
+        return convertVlessXhttp(proxy);
+    }
+
+    return convertVlessGrpc(proxy);
+}
+
 function convertProxy(proxy) {
     const p = proxy.params;
 
@@ -390,7 +488,7 @@ function convertProxy(proxy) {
         port: proxy.port,
         ...(proxy.type === "anytls"
             ? convertAnyTLS(proxy)
-            : convertVlessGrpc(proxy))
+            : convertVless(proxy))
     };
 
     const fingerprint = mapFingerprint(
