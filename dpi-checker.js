@@ -201,10 +201,8 @@ async function getLocalPolicyTypes() {
                 );
             }
         }
-    } catch (error) {
-        console.log(
-            `[Discovery] Profile inspection unavailable`
-        );
+    } catch {
+        // Profile inspection is optional.
     }
 
     return types;
@@ -265,10 +263,6 @@ async function getProxies() {
         ) {
             skipped++;
 
-            console.log(
-                `[Discovery] Skipped: ${proxy.name}`
-            );
-
             continue;
         }
 
@@ -294,11 +288,6 @@ async function getProxies() {
         if (EXCLUDED_TYPES.has(type)) {
             skipped++;
 
-            console.log(
-                `[Discovery] Skipped: ` +
-                `${proxy.name} (${type})`
-            );
-
             continue;
         }
 
@@ -306,11 +295,6 @@ async function getProxies() {
             ...proxy,
             type
         });
-
-        console.log(
-            `[Discovery] Added: ${proxy.name}` +
-            ` (${type || "unknown"})`
-        );
     }
 
     return {
@@ -524,11 +508,6 @@ function request(proxy, direction, size, timeout, label) {
 
                 error: error ? String(error) : ""
             };
-
-            console.log(
-                `[${proxy.name}] ${label}: ` +
-                JSON.stringify(result)
-            );
 
             resolve(result);
         }
@@ -783,10 +762,6 @@ async function testBandwidthDirection(proxy, direction) {
 
     const samples = [];
 
-    console.log(
-        `[Bandwidth] ${proxy.name} | ${direction}`
-    );
-
     // Warm up connection.
     // Excluded from bandwidth measurement.
 
@@ -921,11 +896,6 @@ async function testBandwidthDirection(proxy, direction) {
         samples
     };
 
-    console.log(
-        `[Bandwidth result] ${proxy.name}: ` +
-        JSON.stringify(result)
-    );
-
     return result;
 }
 
@@ -1024,10 +994,6 @@ async function runBandwidthTests(results) {
             continue;
         }
 
-        console.log(
-            `[Bandwidth] Starting ${result.proxy.name}`
-        );
-
         try {
             result.speed = await testSpeed(
                 result.proxy
@@ -1059,11 +1025,6 @@ async function runBandwidthTests(results) {
             }
         } catch (error) {
             result.warnings.push("SPEED ERROR");
-
-            console.log(
-                `[Bandwidth] ${result.proxy.name}: ` +
-                String(error)
-            );
         } finally {
             uploadPayload = null;
         }
@@ -1224,16 +1185,6 @@ async function main() {
         return;
     }
 
-    console.log(
-        `[DPI Checker] Platform: ` +
-        `${IS_MAC ? "macOS" : "iOS / other"}`
-    );
-
-    console.log(
-        `[DPI Checker] Proxies: ${proxies.length}, ` +
-        `excluded: ${discovery.skipped}`
-    );
-
     // Phase 1:
     // Parallel connectivity and DPI diagnostics.
 
@@ -1305,10 +1256,6 @@ async function main() {
 
 main().catch(error => {
     uploadPayload = null;
-
-    console.log(
-        `[DPI Checker] Fatal error: ${String(error)}`
-    );
 
     $done({
         title: "DPI Checker",
