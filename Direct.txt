@@ -36,3 +36,4 @@ DOMAIN-SUFFIX,appsflyersdk.com
 DOMAIN-SUFFIX,softtravel.tech
 DOMAIN-SUFFIX,alfaonline.org
 DOMAIN-SUFFIX,edna.id
+DOMAIN-SUFFIX,konsierge.com
