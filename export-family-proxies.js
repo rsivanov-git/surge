@@ -205,7 +205,7 @@ function parseProxy(line) {
         return null;
     }
 
-    if (type !== "anytls" && type !== "vless") {
+    if (type !== "anytls" && type !== "vless" && type !== "h2-connect") {
         throw new Error(
             `Unsupported protocol: ${type} (${name})`
         );
@@ -231,7 +231,20 @@ function parseProxy(line) {
 
     const params = Object.create(null);
 
-    for (const field of fields.slice(3)) {
+    let start = 3;
+
+    // Surge also accepts a positional username and password.
+    if (type === "h2-connect" && fields.length > 3 &&
+        !/^[\w-]+\s*=/.test(fields[3])) {
+        if (fields.length < 5) {
+            throw new Error(`Incomplete credentials: ${name}`);
+        }
+        params.username = unquote(fields[3]);
+        params.password = unquote(fields[4]);
+        start = 5;
+    }
+
+    for (const field of fields.slice(start)) {
         const index = field.indexOf("=");
 
         if (index < 1) {
@@ -456,6 +469,51 @@ function convertVless(proxy) {
     return convertVlessGrpc(proxy);
 }
 
+// Mihomo's naive HTTPS transport negotiates HTTP/2 and uses plain
+// CONNECT streams when the server does not negotiate padding.
+// Its UDP-over-TCP protocol is incompatible with RFC 9298 CONNECT-UDP.
+function convertH2Connect(proxy) {
+    const p = proxy.params;
+    const result = {
+        name: proxy.name,
+        type: "naive",
+        server: proxy.server,
+        port: proxy.port,
+        protocol: "https",
+        sni: p.sni || proxy.server,
+        udp: false
+    };
+
+    if (p.username !== undefined || p.password !== undefined) {
+        if (!p.username || p.password === undefined) {
+            throw new Error(`Incomplete credentials: ${proxy.name}`);
+        }
+        result.username = p.username;
+        result.password = p.password;
+    }
+
+    if (p["server-cert-verify-name"] &&
+        p["server-cert-verify-name"] !== result.sni) {
+        throw new Error(`Unsupported certificate name: ${proxy.name}`);
+    }
+    if (p["skip-cert-verify"] !== undefined &&
+        parseBoolean(p["skip-cert-verify"], "skip-cert-verify")) {
+        throw new Error(`Unsupported skip-cert-verify: ${proxy.name}`);
+    }
+    if (p.headers) {
+        if (/[\r\n]|<random-string\(/i.test(p.headers)) {
+            throw new Error(`Unsupported headers: ${proxy.name}`);
+        }
+        result["extra-headers"] = p.headers.split(";")
+            .map(header => header.trim()).filter(Boolean).join("\r\n");
+    }
+    if (p.tfo !== undefined) {
+        result.tfo = parseBoolean(p.tfo, "tfo");
+    }
+
+    return result;
+}
+
 function convertProxy(proxy) {
     const p = proxy.params;
 
@@ -479,6 +537,10 @@ function convertProxy(proxy) {
         throw new Error(
             `Unsupported sni=off: ${proxy.name}`
         );
+    }
+
+    if (proxy.type === "h2-connect") {
+        return convertH2Connect(proxy);
     }
 
     const result = {
