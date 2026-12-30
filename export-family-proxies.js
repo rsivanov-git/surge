@@ -205,7 +205,7 @@ function parseProxy(line) {
         return null;
     }
 
-    if (type !== "anytls" && type !== "vless" && type !== "h2-connect") {
+    if (type !== "anytls" && type !== "vless" && type !== "h2-connect" && type !== "masque") {
         throw new Error(
             `Unsupported protocol: ${type} (${name})`
         );
@@ -234,7 +234,7 @@ function parseProxy(line) {
     let start = 3;
 
     // Surge also accepts a positional username and password.
-    if (type === "h2-connect" && fields.length > 3 &&
+    if ((type === "h2-connect" || type === "masque") && fields.length > 3 &&
         !/^[\w-]+\s*=/.test(fields[3])) {
         if (fields.length < 5) {
             throw new Error(`Incomplete credentials: ${name}`);
@@ -469,17 +469,17 @@ function convertVless(proxy) {
     return convertVlessGrpc(proxy);
 }
 
-// Mihomo's naive HTTPS transport negotiates HTTP/2 and uses plain
+// Mihomo's naive transport uses HTTPS for H2 and QUIC for H3, with plain
 // CONNECT streams when the server does not negotiate padding.
 // Its UDP-over-TCP protocol is incompatible with RFC 9298 CONNECT-UDP.
-function convertH2Connect(proxy) {
+function convertHttpConnect(proxy) {
     const p = proxy.params;
     const result = {
         name: proxy.name,
         type: "naive",
         server: proxy.server,
         port: proxy.port,
-        protocol: "https",
+        protocol: proxy.type === "masque" ? "quic" : "https",
         sni: p.sni || proxy.server,
         udp: false
     };
@@ -507,7 +507,10 @@ function convertH2Connect(proxy) {
         result["extra-headers"] = p.headers.split(";")
             .map(header => header.trim()).filter(Boolean).join("\r\n");
     }
-    if (p.tfo !== undefined) {
+    if (proxy.type === "masque" && p.alpn && p.alpn !== "h3") {
+        throw new Error(`Unsupported MASQUE ALPN: ${proxy.name}`);
+    }
+    if (proxy.type !== "masque" && p.tfo !== undefined) {
         result.tfo = parseBoolean(p.tfo, "tfo");
     }
 
@@ -539,8 +542,8 @@ function convertProxy(proxy) {
         );
     }
 
-    if (proxy.type === "h2-connect") {
-        return convertH2Connect(proxy);
+    if (proxy.type === "h2-connect" || proxy.type === "masque") {
+        return convertHttpConnect(proxy);
     }
 
     const result = {
