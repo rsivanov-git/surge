@@ -469,19 +469,52 @@ function convertVless(proxy) {
     return convertVlessGrpc(proxy);
 }
 
-// Mihomo's naive transport uses HTTPS for H2 and QUIC for H3, with plain
-// CONNECT streams when the server does not negotiate padding.
-// Its UDP-over-TCP protocol is incompatible with RFC 9298 CONNECT-UDP.
-function convertHttpConnect(proxy) {
+// masqueProfiles is URL-encoded JSON keyed by exported name (without *).
+// Each entry needs "private-key" and "public-key", optionally "ip"/"ipv6".
+// Only use dedicated family credentials: both keys go into the shared Gist.
+function convertMasque(proxy, profiles) {
+    const p = proxy.params;
+    const profile = profiles?.[proxy.name];
+    if (!profile || !["private-key", "public-key"].every(key =>
+        typeof profile[key] === "string" && profile[key].trim())) {
+        throw new Error(`Missing masqueProfiles keys for ${proxy.name}`);
+    }
+    if (p.alpn && p.alpn !== "h3") {
+        throw new Error(`Unsupported MASQUE ALPN: ${proxy.name}`);
+    }
+    if (p.headers || p["server-cert-verify-name"] ||
+        (p["skip-cert-verify"] && parseBoolean(p["skip-cert-verify"], "skip-cert-verify"))) {
+        throw new Error(`Unsupported MASQUE headers or certificate options: ${proxy.name}`);
+    }
+    // Native Mihomo MASQUE authenticates with keys, not HTTP credentials.
+    const result = {
+        name: proxy.name,
+        type: "masque",
+        server: proxy.server,
+        port: proxy.port,
+        network: "quic",
+        sni: p.sni || proxy.server,
+        "private-key": profile["private-key"],
+        "public-key": profile["public-key"],
+        udp: true
+    };
+    for (const key of ["ip", "ipv6"]) {
+        if (profile[key]) result[key] = profile[key];
+    }
+    return result;
+}
+
+function convertH2Connect(proxy) {
     const p = proxy.params;
     const result = {
         name: proxy.name,
-        type: "naive",
+        type: "http",
         server: proxy.server,
         port: proxy.port,
-        protocol: proxy.type === "masque" ? "quic" : "https",
+        tls: true,
+        alpn: ["h2"],
         sni: p.sni || proxy.server,
-        udp: false
+        udp: true
     };
 
     if (p.username !== undefined || p.password !== undefined) {
@@ -504,20 +537,23 @@ function convertHttpConnect(proxy) {
         if (/[\r\n]|<random-string\(/i.test(p.headers)) {
             throw new Error(`Unsupported headers: ${proxy.name}`);
         }
-        result["extra-headers"] = p.headers.split(";")
-            .map(header => header.trim()).filter(Boolean).join("\r\n");
+        result.headers = Object.create(null);
+        for (const header of p.headers.split(";")) {
+            if (!header.trim()) continue;
+            const colon = header.indexOf(":");
+            const key = header.slice(0, colon).trim();
+            if (colon < 1 || !key) throw new Error(`Invalid header: ${proxy.name}`);
+            result.headers[key] = header.slice(colon + 1).trim();
+        }
     }
-    if (proxy.type === "masque" && p.alpn && p.alpn !== "h3") {
-        throw new Error(`Unsupported MASQUE ALPN: ${proxy.name}`);
-    }
-    if (proxy.type !== "masque" && p.tfo !== undefined) {
+    if (p.tfo !== undefined) {
         result.tfo = parseBoolean(p.tfo, "tfo");
     }
 
     return result;
 }
 
-function convertProxy(proxy) {
+function convertProxy(proxy, profiles) {
     const p = proxy.params;
 
     // Reject advanced options that cannot be safely
@@ -542,8 +578,11 @@ function convertProxy(proxy) {
         );
     }
 
-    if (proxy.type === "h2-connect" || proxy.type === "masque") {
-        return convertHttpConnect(proxy);
+    if (proxy.type === "masque") {
+        return convertMasque(proxy, profiles);
+    }
+    if (proxy.type === "h2-connect") {
+        return convertH2Connect(proxy);
     }
 
     const result = {
@@ -592,7 +631,7 @@ function convertProxy(proxy) {
     return result;
 }
 
-function convertProxies(content) {
+function convertProxies(content, profiles) {
     const proxies = [];
     const names = new Set();
 
@@ -603,7 +642,7 @@ function convertProxies(content) {
             continue;
         }
 
-        const proxy = convertProxy(source);
+        const proxy = convertProxy(source, profiles);
 
         if (names.has(proxy.name)) {
             throw new Error(
@@ -713,7 +752,15 @@ async function main() {
     const args = readArguments();
 
     const content = await readProxies();
-    const proxies = convertProxies(content);
+    let profiles;
+    if (args.masqueProfiles) {
+        try {
+            profiles = JSON.parse(args.masqueProfiles);
+        } catch {
+            throw new Error("Invalid masqueProfiles JSON");
+        }
+    }
+    const proxies = convertProxies(content, profiles);
     const yaml = generateYaml(proxies);
 
     const existing = await githubRequest("get", args);
